@@ -1,60 +1,81 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;700&display=swap');
 @import "tailwindcss";
 
 @theme {
   --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
-  --font-display: "Space Grotesk", sans-serif;
+  --color-m3-brand: #6750A4;
+  --color-m3-brand-container: #EADDFF;
+  --color-m3-on-brand: #ffffff;
+  --color-m3-on-brand-container: #21005D;
+  --color-m3-surface: #ffffff;
+  --color-m3-background: #F7F9FC;
+  --color-m3-outline: #E1E3E1;
+  --color-m3-on-surface: #1D1B20;
+  --color-m3-on-surface-variant: #49454F;
+  --color-m3-error: #B3261E;
+  --color-m3-error-container: #FDECEB;
+  --color-m3-on-error-container: #410E0B;
 }
 
 body {
   font-family: var(--font-sans);
-  background-color: #020617; /* Slate 950 base */
-  color: #f1f5f9;
+  background-color: var(--color-m3-background);
+  color: var(--color-m3-on-surface);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* Custom gorgeous scrollbar for our panels */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+/* Polished Interactive Micro-Interactions */
+.btn-press {
+  transition: transform 0.15s cubic-bezier(0.16, 1, 0.3, 1), background-color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
+}
+.btn-press:active {
+  transform: scale(0.97);
 }
 
-::-webkit-scrollbar-track {
-  background: rgba(15, 23, 42, 0.6);
+.card-interactive {
+  transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.22s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.2s ease, background-color 0.2s ease;
+}
+.card-interactive:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 4px 12px -2px rgba(0, 0, 0, 0.06), 0 2px 6px -1px rgba(0, 0, 0, 0.04);
 }
 
-::-webkit-scrollbar-thumb {
-  background: rgba(99, 102, 241, 0.2);
-  border-radius: 9999px;
+/* Smooth Tab and Switch Pill Transitions */
+.tab-transition {
+  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(99, 102, 241, 0.45);
+/* Smooth Checkbox Animation */
+.checkbox-anim {
+  transition: all 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.checkbox-anim:active {
+  transform: scale(0.9);
 }
 
-/* Animation helpers for desktop transitions */
-@keyframes fadeInDown {
-  from {
-    opacity: 0;
-    transform: translateY(-8px);
+/* Subtle Shimmer Skeleton */
+@keyframes shimmer {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+
+.animate-shimmer {
+  background: linear-gradient(90deg, #F3EDF7 25%, #EADDFF 50%, #F3EDF7 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.5s infinite linear;
+}
+
+/* Accessibility: Respect Prefers-Reduced-Motion */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
 }
 
-.animate-fade-in-down {
-  animation: fadeInDown 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-}
-
-@keyframes fadeIn {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
-
-.animate-fade-in {
-  animation: fadeIn 0.3s ease-out forwards;
-}

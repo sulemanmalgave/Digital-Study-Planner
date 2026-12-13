@@ -1,0 +1,446 @@
+import React, { useState } from 'react';
+import { 
+  User, 
+  Lock, 
+  Eye, 
+  EyeOff, 
+  Check, 
+  ArrowRight, 
+  Loader2, 
+  LogOut, 
+  ShieldCheck, 
+  AlertCircle
+} from 'lucide-react';
+import { 
+  AuthUserProfile,
+  handleSignUp,
+  handleSignIn,
+  handleSignOut
+} from '../lib/emailAuth';
+import { useTranslation } from '../lib/i18n';
+
+interface EmailAuthCardProps {
+  authUser?: AuthUserProfile | null;
+  onAuthSuccess: (user: AuthUserProfile, hasActiveSubscription?: boolean, subscription?: any) => void;
+  onSignOut?: () => void;
+  title?: string;
+  compact?: boolean;
+}
+
+type AuthMode = 'signup' | 'login';
+
+export default function EmailAuthCard({
+  authUser,
+  onAuthSuccess,
+  onSignOut,
+  title,
+  compact = false,
+}: EmailAuthCardProps) {
+  const { language } = useTranslation();
+  const [mode, setMode] = useState<AuthMode>('signup');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
+
+  const switchMode = (newMode: AuthMode) => {
+    setMode(newMode);
+    setError(null);
+    setSuccessMessage(null);
+    setPassword('');
+    setConfirmPassword('');
+  };
+
+  // 1. Sign Up Handler (USERNAME + PASSWORD + CONFIRM PASSWORD)
+  const onSubmitSignUp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isLoading) return;
+    setError(null);
+    setSuccessMessage(null);
+
+    const cleanUsername = username.trim();
+
+    if (!cleanUsername) {
+      setError(language === 'fr-FR' ? "Le nom d'utilisateur est requis." : 'Username is required.');
+      return;
+    }
+    if (cleanUsername.length < 2) {
+      setError(language === 'fr-FR' ? "Le nom d'utilisateur doit contenir au moins 2 caractères." : 'Username must be at least 2 characters.');
+      return;
+    }
+    if (!password) {
+      setError(language === 'fr-FR' ? 'Le mot de passe est obligatoire.' : 'Password is required.');
+      return;
+    }
+    if (password.length < 6) {
+      setError(language === 'fr-FR' ? 'Le mot de passe doit comporter au moins 6 caractères.' : 'Password must be at least 6 characters.');
+      return;
+    }
+    if (!confirmPassword) {
+      setError(language === 'fr-FR' ? 'Veuillez confirmer votre mot de passe.' : 'Confirm Password is required.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setError(language === 'fr-FR' ? 'Les mots de passe ne correspondent pas.' : 'Passwords do not match.');
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      const result = await handleSignUp(cleanUsername, password, confirmPassword);
+      setSuccessMessage(language === 'fr-FR' ? 'Compte créé avec succès.' : 'Account created successfully.');
+      onAuthSuccess(result.user, result.hasActiveSubscription, result.subscription);
+    } catch (err: any) {
+      console.warn('[EmailAuthCard] Signup notice:', err?.message || err);
+      setError(err?.message || (language === 'fr-FR' ? 'Échec de la création du compte. Veuillez réessayer.' : 'Failed to create account. Please try again.'));
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // 2. Log In Handler (USERNAME + PASSWORD)
+  const onSubmitLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isLoading) return;
+    setError(null);
+    setSuccessMessage(null);
+
+    const cleanUsername = username.trim();
+
+    if (!cleanUsername) {
+      setError(language === 'fr-FR' ? "Veuillez saisir votre nom d'utilisateur." : 'Please enter your Username.');
+      return;
+    }
+    if (!password) {
+      setError(language === 'fr-FR' ? 'Veuillez saisir votre mot de passe.' : 'Please enter your password.');
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      const result = await handleSignIn(cleanUsername, password);
+      setSuccessMessage(language === 'fr-FR' ? 'Connexion réussie.' : 'Logged in successfully.');
+      onAuthSuccess(result.user, result.hasActiveSubscription, result.subscription);
+    } catch (err: any) {
+      console.warn('[EmailAuthCard] Login notice:', err?.message || err);
+      setError(err?.message || (language === 'fr-FR' ? "Échec de la connexion. Veuillez vérifier votre nom d'utilisateur et mot de passe." : 'Failed to log in. Please check your Username and password.'));
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const onSignOutClick = async () => {
+    await handleSignOut();
+    if (onSignOut) {
+      onSignOut();
+    }
+    switchMode('login');
+  };
+
+  // If user is already authenticated
+  if (authUser) {
+    return (
+      <div 
+        className="p-3.5 bg-emerald-50/80 border border-emerald-200/90 rounded-2xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs"
+        id="authenticated-email-account-card"
+      >
+        <div className="flex items-center gap-3 min-w-0">
+          {authUser.photoURL ? (
+            <img 
+              src={authUser.photoURL} 
+              alt={authUser.displayName || 'User'} 
+              className="w-9 h-9 rounded-full border border-emerald-300 shadow-xs shrink-0 object-cover" 
+              referrerPolicy="no-referrer" 
+            />
+          ) : (
+            <div className="w-9 h-9 rounded-full bg-[#6750A4] text-white font-bold text-xs flex items-center justify-center shadow-xs shrink-0">
+              {(authUser.username || authUser.displayName || authUser.name || 'U')[0].toUpperCase()}
+            </div>
+          )}
+          <div className="min-w-0">
+            <div className="font-bold text-slate-900 truncate flex items-center gap-1.5">
+              <span>{authUser.username || authUser.displayName || authUser.name || (language === 'fr-FR' ? 'Utilisateur Study Planner' : 'Study Planner User')}</span>
+              <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-100/90 px-2 py-0.5 rounded-full">
+                <Check className="w-3 h-3 text-emerald-600 shrink-0" />
+                {language === 'fr-FR' ? 'Compte actif' : 'Active Account'}
+              </span>
+            </div>
+            {authUser.email && !authUser.email.endsWith('@studyplanner.internal') && (
+              <div className="text-[11px] text-slate-600 truncate mt-0.5">{authUser.email}</div>
+            )}
+            <div className="text-[10px] text-slate-500 font-mono mt-0.5">ID: {authUser.userId || authUser.uid}</div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={onSignOutClick}
+          className="px-3 py-1.5 bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer shadow-xs shrink-0 self-end sm:self-auto"
+          id="signout-email-account-btn"
+        >
+          <LogOut className="w-3.5 h-3.5" />
+          <span>{language === 'fr-FR' ? 'Déconnexion' : 'Sign Out'}</span>
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="bg-slate-50 border border-slate-200/90 rounded-2xl p-4 space-y-3.5" id="email-account-auth-container">
+      {/* Header Tabs / Nav */}
+      <div className="flex items-center justify-between border-b border-slate-200/70 pb-2.5">
+        <div>
+          <h4 className="text-xs font-bold text-slate-900 tracking-tight flex items-center gap-1.5">
+            <ShieldCheck className="w-4 h-4 text-[#6750A4] shrink-0" />
+            <span>
+              {mode === 'signup' && (title || (language === 'fr-FR' ? 'Créer un compte' : 'Create Account'))}
+              {mode === 'login' && (language === 'fr-FR' ? 'Connexion' : 'Log In')}
+            </span>
+          </h4>
+          <p className="text-[11px] text-slate-600 mt-0.5 leading-snug">
+            {mode === 'signup' && (language === 'fr-FR' ? "Entrez votre nom d'utilisateur et mot de passe." : 'Enter your username and password below to get started.')}
+            {mode === 'login' && (language === 'fr-FR' ? "Connectez-vous avec votre nom d'utilisateur et mot de passe." : 'Sign in with your Username and password to access your workspace.')}
+          </p>
+        </div>
+
+        {/* Quick toggle between Sign Up and Log In */}
+        <div className="flex items-center bg-slate-200/60 p-0.5 rounded-lg text-[11px] font-bold">
+          <button
+            type="button"
+            onClick={() => switchMode('signup')}
+            className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
+              mode === 'signup' 
+                ? 'bg-white text-[#6750A4] shadow-xs' 
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+            id="tab-create-account-btn"
+          >
+            {language === 'fr-FR' ? 'Inscription' : 'Sign Up'}
+          </button>
+          <button
+            type="button"
+            onClick={() => switchMode('login')}
+            className={`px-2.5 py-1 rounded-md transition-all cursor-pointer ${
+              mode === 'login' 
+                ? 'bg-white text-[#6750A4] shadow-xs' 
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+            id="tab-login-btn"
+          >
+            {language === 'fr-FR' ? 'Connexion' : 'Log In'}
+          </button>
+        </div>
+      </div>
+
+      {/* Error Alert */}
+      {error && (
+        <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-700 text-xs rounded-xl flex items-start gap-2" id="email-auth-error-alert">
+          <AlertCircle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />
+          <div className="flex-1 leading-snug break-words">{error}</div>
+        </div>
+      )}
+
+      {/* Success Alert */}
+      {successMessage && !error && (
+        <div className="p-2.5 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs rounded-xl flex items-center gap-2" id="email-auth-status-alert">
+          <Check className="w-4 h-4 shrink-0 text-emerald-600" />
+          <div className="flex-1 font-medium">{successMessage}</div>
+        </div>
+      )}
+
+      {/* ======================================================= */}
+      {/* 1. SIGNUP FORM: Username + Password + Confirm Password  */}
+      {/* ======================================================= */}
+      {mode === 'signup' && (
+        <form onSubmit={onSubmitSignUp} className="space-y-3" id="email-signup-form">
+          <div className="space-y-1">
+            <label className="text-[11px] font-bold text-slate-700 block">{language === 'fr-FR' ? "Nom d'utilisateur" : 'Username'}</label>
+            <div className="relative">
+              <User className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder={language === 'fr-FR' ? "Choisissez un nom d'utilisateur" : 'Choose a username'}
+                required
+                className="w-full pl-9 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-[#6750A4] focus:ring-1 focus:ring-[#6750A4]"
+                id="email-auth-username-input"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-[11px] font-bold text-slate-700 block">{language === 'fr-FR' ? 'Mot de passe' : 'Password'}</label>
+            <div className="relative">
+              <Lock className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type={showPassword ? 'text' : 'password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder={language === 'fr-FR' ? 'Minimum 6 caractères' : 'Minimum 6 characters'}
+                minLength={6}
+                required
+                className="w-full pl-9 pr-9 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-[#6750A4] focus:ring-1 focus:ring-[#6750A4]"
+                id="email-auth-password-input"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword(!showPassword)}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer p-1"
+                tabIndex={-1}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+              >
+                {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-[11px] font-bold text-slate-700 block">{language === 'fr-FR' ? 'Confirmer le mot de passe' : 'Confirm Password'}</label>
+            <div className="relative">
+              <Lock className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type={showConfirmPassword ? 'text' : 'password'}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder={language === 'fr-FR' ? 'Retapez le mot de passe' : 'Confirm your password'}
+                minLength={6}
+                required
+                className="w-full pl-9 pr-9 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-[#6750A4] focus:ring-1 focus:ring-[#6750A4]"
+                id="email-auth-confirm-password-input"
+              />
+              <button
+                type="button"
+                onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer p-1"
+                tabIndex={-1}
+                aria-label={showConfirmPassword ? 'Hide password' : 'Show password'}
+              >
+                {showConfirmPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+          </div>
+
+          <div className="pt-1">
+            <button
+              type="submit"
+              disabled={isLoading}
+              className="w-full py-2.5 px-4 bg-[#6750A4] hover:bg-[#523e85] active:scale-[0.99] text-white rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 shadow-xs disabled:opacity-50 cursor-pointer"
+              id="create-account-btn"
+            >
+              {isLoading ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>{language === 'fr-FR' ? 'Création du compte...' : 'Creating Account...'}</span>
+                </>
+              ) : (
+                <>
+                  <span>{language === 'fr-FR' ? 'Créer un compte' : 'Create Account'}</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </>
+              )}
+            </button>
+          </div>
+
+          <div className="text-center pt-1">
+            <button
+              type="button"
+              onClick={() => switchMode('login')}
+              className="text-[11px] text-slate-600 hover:text-[#6750A4] font-medium cursor-pointer"
+              id="switch-to-login-btn"
+            >
+              {language === 'fr-FR' ? 'Vous avez déjà un compte ? ' : 'Already have an account? '}
+              <span className="font-bold text-[#6750A4] underline">{language === 'fr-FR' ? 'Se connecter' : 'Log In'}</span>
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* ======================================================= */}
+      {/* 2. LOGIN FORM: Username + Password                      */}
+      {/* ======================================================= */}
+      {mode === 'login' && (
+        <form onSubmit={onSubmitLogin} className="space-y-3" id="email-login-form">
+          <div className="space-y-1">
+            <label className="text-[11px] font-bold text-slate-700 block">{language === 'fr-FR' ? "Nom d'utilisateur" : 'Username'}</label>
+            <div className="relative">
+              <User className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder={language === 'fr-FR' ? "Votre nom d'utilisateur" : 'Your username'}
+                required
+                className="w-full pl-9 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-[#6750A4] focus:ring-1 focus:ring-[#6750A4]"
+                id="email-login-username-input"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-[11px] font-bold text-slate-700 block">{language === 'fr-FR' ? 'Mot de passe' : 'Password'}</label>
+            <div className="relative">
+              <Lock className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type={showPassword ? 'text' : 'password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder={language === 'fr-FR' ? 'Entrez votre mot de passe' : 'Enter your password'}
+                required
+                className="w-full pl-9 pr-9 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-[#6750A4] focus:ring-1 focus:ring-[#6750A4]"
+                id="email-login-password-input"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword(!showPassword)}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer p-1"
+                tabIndex={-1}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+              >
+                {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+          </div>
+
+          <div className="pt-1">
+            <button
+              type="submit"
+              disabled={isLoading}
+              className="w-full py-2.5 px-4 bg-[#6750A4] hover:bg-[#523e85] active:scale-[0.99] text-white rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 shadow-xs disabled:opacity-50 cursor-pointer"
+              id="login-account-btn"
+            >
+              {isLoading ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>{language === 'fr-FR' ? 'Connexion en cours...' : 'Logging In...'}</span>
+                </>
+              ) : (
+                <>
+                  <span>{language === 'fr-FR' ? 'Se connecter' : 'Log In'}</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </>
+              )}
+            </button>
+          </div>
+
+          <div className="text-center pt-1">
+            <button
+              type="button"
+              onClick={() => switchMode('signup')}
+              className="text-[11px] text-slate-600 hover:text-[#6750A4] font-medium cursor-pointer"
+              id="switch-to-signup-btn"
+            >
+              {language === 'fr-FR' ? 'Nouvel utilisateur ? ' : 'New user? '}
+              <span className="font-bold text-[#6750A4] underline">{language === 'fr-FR' ? 'Créer un compte' : 'Create an account'}</span>
+            </button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+}
