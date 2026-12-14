@@ -14,7 +14,8 @@ import {
   Calendar, 
   Hash, 
   Globe,
-  Mail
+  Mail,
+  RefreshCw
 } from 'lucide-react';
 import { Subscription, UserProfile } from '../types';
 import { 
@@ -146,10 +147,17 @@ export default function UpgradeModal({
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [paymentSuccessMessage, setPaymentSuccessMessage] = useState<string | null>(null);
+  const envFallbackPayPalClientId =
+    typeof import.meta !== 'undefined' && import.meta.env?.VITE_PAYPAL_CLIENT_ID
+      ? String(import.meta.env.VITE_PAYPAL_CLIENT_ID).trim()
+      : '';
   const [serverSubscription, setServerSubscription] = useState<Subscription | null>(null);
-  const [paypalClientId, setPaypalClientId] = useState<string>('');
+  const [paypalClientId, setPaypalClientId] = useState<string>(envFallbackPayPalClientId);
   const [paypalMode, setPaypalMode] = useState<string>('live');
   const [paypalRecurringAvailable, setPaypalRecurringAvailable] = useState<boolean>(false);
+  const [isPayPalConfigLoading, setIsPayPalConfigLoading] = useState<boolean>(false);
+  const [paypalConfigError, setPaypalConfigError] = useState<string | null>(null);
+  const [paypalRetryNonce, setPaypalRetryNonce] = useState<number>(0);
   const [isPayPalSdkReady, setIsPayPalSdkReady] = useState<boolean>(false);
   const [paypalSdkError, setPaypalSdkError] = useState<string | null>(null);
   const paypalContainerRef = useRef<HTMLDivElement | null>(null);
@@ -206,18 +214,6 @@ export default function UpgradeModal({
           setBillingCountry(detected);
         });
       }
-
-      // Fetch public payment configuration (PayPal / Razorpay gateway availability)
-      fetch('/api/subscription/config')
-        .then(res => res.json())
-        .then(cfg => {
-          setPaypalClientId(String(cfg?.paypalClientId || '').trim());
-          setPaypalMode(String(cfg?.paypalMode || 'live'));
-          setPaypalRecurringAvailable(Boolean(cfg?.paypalRecurringAvailable));
-        })
-        .catch(err => {
-          console.warn('[Payment Config Fetch Error]', err);
-        });
 
       // Query authoritative server-side subscription state only for signed-in real users
       const uid = authUser?.uid || authUser?.userId;
@@ -335,9 +331,80 @@ export default function UpgradeModal({
     return null;
   };
 
-  // Load PayPal JS SDK dynamically for international users
+  // Fetch public PayPal configuration from backend (/api/subscription/paypal-config -> /api/subscription/config -> VITE_PAYPAL_CLIENT_ID)
   useEffect(() => {
-    if (!isOpen || isUserPremium || isIndia || !paypalClientId) {
+    if (!isOpen) return;
+
+    let cancelled = false;
+    setIsPayPalConfigLoading(true);
+    setPaypalConfigError(null);
+
+    const loadPayPalConfig = async () => {
+      try {
+        let cfg: any = null;
+        try {
+          const primaryRes = await fetch('/api/subscription/paypal-config');
+          if (primaryRes.ok) {
+            cfg = await primaryRes.json();
+          }
+        } catch {
+          // Fall back cleanly below
+        }
+
+        if (!cfg) {
+          const fallbackRes = await fetch('/api/subscription/config');
+          if (fallbackRes.ok) {
+            cfg = await fallbackRes.json();
+          }
+        }
+
+        if (cancelled) return;
+
+        const resolvedClientId = String(
+          cfg?.clientId || cfg?.paypalClientId || cfg?.PAYPAL_CLIENT_ID || envFallbackPayPalClientId || ''
+        ).trim();
+        const resolvedMode = String(cfg?.mode || cfg?.paypalMode || cfg?.PAYPAL_MODE || 'live').trim() || 'live';
+        const resolvedRecurring = Boolean(cfg?.recurringAvailable ?? cfg?.paypalRecurringAvailable);
+
+        setPaypalClientId(resolvedClientId);
+        setPaypalMode(resolvedMode);
+        setPaypalRecurringAvailable(resolvedRecurring);
+        if (!resolvedClientId) {
+          setPaypalConfigError(
+            language === 'fr-FR'
+              ? 'Identifiant client PayPal introuvable sur le serveur. Veuillez réessayer ou contacter le support.'
+              : 'PayPal Client ID is not configured on the server yet. Please retry or contact support.'
+          );
+        }
+      } catch (err) {
+        if (cancelled) return;
+        console.warn('[PayPal Config Fetch Error]', err);
+        if (envFallbackPayPalClientId) {
+          setPaypalClientId(envFallbackPayPalClientId);
+        } else {
+          setPaypalConfigError(
+            language === 'fr-FR'
+              ? 'Impossible de récupérer la configuration PayPal. Vérifiez votre connexion et réessayez.'
+              : 'Unable to load PayPal configuration from server. Please check your connection and retry.'
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setIsPayPalConfigLoading(false);
+        }
+      }
+    };
+
+    loadPayPalConfig();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, paypalRetryNonce, envFallbackPayPalClientId, language]);
+
+  // Load PayPal JS SDK dynamically for international users (with pending-script attachment, timeout guard & retry)
+  useEffect(() => {
+    if (!isOpen || isUserPremium || isIndia || isPayPalConfigLoading || !paypalClientId) {
       setIsPayPalSdkReady(false);
       return;
     }
@@ -345,58 +412,113 @@ export default function UpgradeModal({
     let cancelled = false;
     setPaypalSdkError(null);
     const desiredRecurring = paypalRecurringAvailable ? 'true' : 'false';
-    const existingScript = document.getElementById('paypal-sdk-js') as HTMLScriptElement | null;
+    const scriptId = 'paypal-sdk-js';
+    let targetScript = document.getElementById(scriptId) as HTMLScriptElement | null;
 
     if (
-      existingScript &&
-      existingScript.dataset.clientId === paypalClientId &&
-      existingScript.dataset.recurring === desiredRecurring &&
+      targetScript &&
+      targetScript.dataset.clientId === paypalClientId &&
+      targetScript.dataset.recurring === desiredRecurring &&
+      targetScript.dataset.retryNonce === String(paypalRetryNonce) &&
+      targetScript.dataset.status !== 'error' &&
       window.paypal?.Buttons
     ) {
       setIsPayPalSdkReady(true);
       return;
     }
 
+    const failMsg =
+      language === 'fr-FR'
+        ? 'Impossible de charger PayPal Checkout. Vérifiez votre connexion ou désactivez les bloqueurs de scripts, puis réessayez.'
+        : 'Unable to load PayPal Checkout SDK. Please check your network or script blockers and retry.';
+
+    const timeoutMs = 15000;
+    let loadTimeoutId: number | null = null;
+
+    const clearLoadTimeout = () => {
+      if (loadTimeoutId !== null) {
+        window.clearTimeout(loadTimeoutId);
+        loadTimeoutId = null;
+      }
+    };
+
+    const handleLoadSuccess = () => {
+      clearLoadTimeout();
+      if (cancelled) return;
+      if (window.paypal?.Buttons) {
+        if (targetScript) targetScript.dataset.status = 'ready';
+        setPaypalSdkError(null);
+        setIsPayPalSdkReady(true);
+      } else {
+        if (targetScript) targetScript.dataset.status = 'error';
+        setIsPayPalSdkReady(false);
+        setPaypalSdkError(failMsg);
+      }
+    };
+
+    const handleLoadFailure = () => {
+      clearLoadTimeout();
+      if (cancelled) return;
+      if (targetScript) targetScript.dataset.status = 'error';
+      setIsPayPalSdkReady(false);
+      setPaypalSdkError(failMsg);
+    };
+
     if (
-      existingScript &&
-      (existingScript.dataset.clientId !== paypalClientId || existingScript.dataset.recurring !== desiredRecurring)
+      targetScript &&
+      (targetScript.dataset.clientId !== paypalClientId ||
+        targetScript.dataset.recurring !== desiredRecurring ||
+        targetScript.dataset.retryNonce !== String(paypalRetryNonce) ||
+        targetScript.dataset.status === 'error')
     ) {
-      existingScript.remove();
+      targetScript.remove();
+      targetScript = null;
       try {
         delete (window as any).paypal;
       } catch {}
     }
 
+    loadTimeoutId = window.setTimeout(() => {
+      if (!cancelled && !window.paypal?.Buttons) {
+        handleLoadFailure();
+      }
+    }, timeoutMs);
+
+    if (targetScript) {
+      // Attach to already-pending script tag so quick modal reopens never spin forever
+      targetScript.addEventListener('load', handleLoadSuccess);
+      targetScript.addEventListener('error', handleLoadFailure);
+      return () => {
+        cancelled = true;
+        clearLoadTimeout();
+        targetScript?.removeEventListener('load', handleLoadSuccess);
+        targetScript?.removeEventListener('error', handleLoadFailure);
+      };
+    }
+
     const script = document.createElement('script');
-    script.id = 'paypal-sdk-js';
+    targetScript = script;
+    script.id = scriptId;
     script.dataset.clientId = paypalClientId;
     script.dataset.recurring = desiredRecurring;
+    script.dataset.retryNonce = String(paypalRetryNonce);
+    script.dataset.status = 'loading';
     script.async = true;
     script.src = paypalRecurringAvailable
       ? `https://www.paypal.com/sdk/js?client-id=${encodeURIComponent(paypalClientId)}&currency=USD&intent=subscription&vault=true`
       : `https://www.paypal.com/sdk/js?client-id=${encodeURIComponent(paypalClientId)}&currency=USD&intent=capture`;
 
-    script.onload = () => {
-      if (!cancelled) {
-        setIsPayPalSdkReady(Boolean(window.paypal?.Buttons));
-      }
-    };
-    script.onerror = () => {
-      if (!cancelled) {
-        setIsPayPalSdkReady(false);
-        setPaypalSdkError(
-          language === 'fr-FR'
-            ? 'Impossible de charger PayPal Checkout. Vérifiez votre connexion ou désactivez les bloqueurs de scripts.'
-            : 'Unable to load PayPal Checkout SDK. Please check your connection or disable strict script blockers.'
-        );
-      }
-    };
+    script.addEventListener('load', handleLoadSuccess);
+    script.addEventListener('error', handleLoadFailure);
     document.body.appendChild(script);
 
     return () => {
       cancelled = true;
+      clearLoadTimeout();
+      script.removeEventListener('load', handleLoadSuccess);
+      script.removeEventListener('error', handleLoadFailure);
     };
-  }, [isOpen, isUserPremium, isIndia, paypalClientId, paypalRecurringAvailable, language]);
+  }, [isOpen, isUserPremium, isIndia, isPayPalConfigLoading, paypalClientId, paypalRecurringAvailable, paypalRetryNonce, language]);
 
   // Helper to load Razorpay SDK dynamically
   const loadRazorpayScript = (): Promise<boolean> => {
@@ -638,11 +760,23 @@ export default function UpgradeModal({
         buttons.render(container).catch((renderErr: any) => {
           if (!disposed) {
             console.warn('[PayPal Buttons Render Warning]', renderErr);
+            setPaypalSdkError(
+              language === 'fr-FR'
+                ? 'Impossible d\'afficher les boutons PayPal. Cliquez sur Réessayer.'
+                : 'PayPal buttons failed to render cleanly. Click Retry below to reload PayPal.'
+            );
           }
         });
       }
     } catch (renderEx: any) {
       console.warn('[PayPal Buttons Exception]', renderEx);
+      if (!disposed) {
+        setPaypalSdkError(
+          language === 'fr-FR'
+            ? 'Erreur lors de l\'initialisation de PayPal Checkout. Cliquez sur Réessayer.'
+            : 'PayPal initialization failed. Click Retry below to reload PayPal.'
+        );
+      }
     }
 
     return () => {
@@ -651,7 +785,7 @@ export default function UpgradeModal({
         container.innerHTML = '';
       }
     };
-  }, [isOpen, isUserPremium, isIndia, isPayPalSdkReady, paypalRecurringAvailable, activeUid, language]);
+  }, [isOpen, isUserPremium, isIndia, isPayPalConfigLoading, paypalConfigError, paypalSdkError, isPayPalSdkReady, paypalRecurringAvailable, activeUid, language]);
 
   // Execute India checkout with duplicate purchase protection (Razorpay; International uses PayPal Buttons)
   const handleCheckout = async () => {
@@ -1234,12 +1368,29 @@ export default function UpgradeModal({
                           : activeGateway.description}
                       </p>
 
-                      {!paypalClientId ? (
-                        <p className="text-[11px] text-amber-700 font-semibold">
-                          {language === 'fr-FR'
-                            ? 'PayPal Checkout est en cours de finalisation sur le serveur.'
-                            : 'PayPal Checkout is awaiting live server key configuration.'}
-                        </p>
+                      {isPayPalConfigLoading ? (
+                        <div className="flex items-center justify-center gap-2 py-3 text-xs text-slate-600" id="paypal-config-loading">
+                          <Loader2 className="w-4 h-4 animate-spin text-[#6750A4]" />
+                          <span>{t('premium.paypalLoading')}</span>
+                        </div>
+                      ) : paypalConfigError || !paypalClientId ? (
+                        <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl space-y-2" id="paypal-config-error">
+                          <p className="text-[11px] text-amber-800 font-semibold">
+                            {paypalConfigError ||
+                              (language === 'fr-FR'
+                                ? 'PayPal Checkout est en attente de configuration serveur.'
+                                : 'PayPal Checkout is awaiting live server key configuration.')}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => setPaypalRetryNonce((n) => n + 1)}
+                            id="retry-paypal-config-btn"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-amber-100/70 border border-amber-300 text-amber-900 rounded-lg text-[11px] font-bold transition-colors cursor-pointer"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>{language === 'fr-FR' ? 'Réessayer' : 'Retry PayPal'}</span>
+                          </button>
+                        </div>
                       ) : !authUser || !isRealUserId(activeUid) ? (
                         <button
                           type="button"
@@ -1255,16 +1406,30 @@ export default function UpgradeModal({
                         </button>
                       ) : (
                         <div className="space-y-2">
-                          {paypalSdkError && (
-                            <p className="text-[11px] text-rose-600 font-semibold">{paypalSdkError}</p>
-                          )}
-                          {!isPayPalSdkReady && !paypalSdkError && (
-                            <div className="flex items-center justify-center gap-2 py-3 text-xs text-slate-500">
-                              <Loader2 className="w-4 h-4 animate-spin text-[#6750A4]" />
-                              <span>{language === 'fr-FR' ? 'Chargement de PayPal...' : 'Loading PayPal Checkout...'}</span>
+                          {paypalSdkError ? (
+                            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl space-y-2" id="paypal-sdk-error">
+                              <p className="text-[11px] text-rose-700 font-semibold">{paypalSdkError}</p>
+                              <button
+                                type="button"
+                                onClick={() => setPaypalRetryNonce((n) => n + 1)}
+                                id="retry-paypal-sdk-btn"
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-rose-100/60 border border-rose-300 text-rose-800 rounded-lg text-[11px] font-bold transition-colors cursor-pointer"
+                              >
+                                <RefreshCw className="w-3.5 h-3.5" />
+                                <span>{language === 'fr-FR' ? 'Recharger PayPal' : 'Retry PayPal'}</span>
+                              </button>
                             </div>
-                          )}
-                          <div id="paypal-button-container" ref={paypalContainerRef} className="min-h-[46px]" />
+                          ) : !isPayPalSdkReady ? (
+                            <div className="flex items-center justify-center gap-2 py-3 text-xs text-slate-600" id="paypal-sdk-loading">
+                              <Loader2 className="w-4 h-4 animate-spin text-[#6750A4]" />
+                              <span>{t('premium.paypalLoading')}</span>
+                            </div>
+                          ) : null}
+                          <div
+                            id="paypal-button-container"
+                            ref={paypalContainerRef}
+                            className={isPayPalSdkReady && !paypalSdkError ? 'min-h-[46px]' : 'hidden'}
+                          />
                         </div>
                       )}
                     </div>

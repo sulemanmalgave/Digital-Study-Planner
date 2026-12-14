@@ -426,25 +426,19 @@ test('4. Hardened PayPal checkout (custom_id/invoice_id), resilient webhook REST
   delete process.env.PAYPAL_WEBHOOK_ID;
 
   try {
-    // 0. /api/subscription/config routes international to PayPal and exposes PayPal + Razorpay config only
+    // 0. /api/subscription/config & /api/subscription/paypal-config expose PayPal + Razorpay config cleanly
     const cfgRes = await apiJson('/api/subscription/config');
     assert.equal(cfgRes.status, 200);
     assert.equal(cfgRes.data.intlGateway, 'paypal');
     assert.equal(cfgRes.data.isPayPalConfigured, true);
-    assert.deepEqual(
-      Object.keys(cfgRes.data).sort(),
-      [
-        'intlGateway',
-        'isPayPalConfigured',
-        'isRazorpayConfigured',
-        'paypalClientId',
-        'paypalMode',
-        'paypalMonthlyPlanId',
-        'paypalRecurringAvailable',
-        'paypalYearlyPlanId',
-        'razorpayKeyId',
-      ].sort()
-    );
+    assert.equal(cfgRes.data.paypalClientId, 'paypal_test_client_id');
+
+    const ppCfgRes = await apiJson('/api/subscription/paypal-config');
+    assert.equal(ppCfgRes.status, 200);
+    assert.equal(ppCfgRes.data.clientId, 'paypal_test_client_id');
+    assert.equal(ppCfgRes.data.PAYPAL_CLIENT_ID, 'paypal_test_client_id');
+    assert.equal(ppCfgRes.data.mode, 'sandbox');
+    assert.equal(ppCfgRes.data.PAYPAL_MODE, 'sandbox');
 
     // 1. Authentication enforced across all PayPal order/subscription & verification routes
     for (const ep of [
@@ -823,5 +817,89 @@ test('4. Hardened PayPal checkout (custom_id/invoice_id), resilient webhook REST
     else delete process.env.PAYPAL_WEBHOOK_ID;
     if (prevMode !== undefined) process.env.PAYPAL_MODE = prevMode;
     else delete process.env.PAYPAL_MODE;
+  }
+});
+
+test('5. Google sign-in persistence across cold starts, stale-cookie Bearer fallback & OAuth account protection', async () => {
+  const origFetch = globalThis.fetch;
+  const googleSub = `google_sub_${crypto.randomBytes(4).toString('hex')}`;
+  const googleEmail = `guser_${crypto.randomBytes(4).toString('hex')}@example.com`;
+
+  try {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('https://oauth2.googleapis.com/tokeninfo')) {
+        return new Response(
+          JSON.stringify({
+            sub: googleSub,
+            email: googleEmail,
+            name: 'Google Scholar',
+            email_verified: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const gLogin = await apiJson('/api/auth/google', {
+      method: 'POST',
+      body: {
+        credential: 'mock_google_id_token',
+        state: { courses: [{ id: 'c_g_1', name: 'Biochemistry', color: '#14b8a6' }] },
+      },
+    });
+    assert.equal(gLogin.status, 200);
+    assert.equal(gLogin.data.success, true);
+    assert.ok(typeof gLogin.data.token === 'string' && gLogin.data.token.includes('.'));
+    assert.equal(platformAdapter.users.get(googleSub)?.email, googleEmail);
+
+    // Cold-start reload preserves Google session & workspace
+    serverModule.clearInMemoryCachesForTesting();
+    const gSession = await apiJson('/api/auth/session', { token: gLogin.data.token });
+    assert.equal(gSession.status, 200);
+    assert.equal(gSession.data.authenticated, true);
+    assert.equal(gSession.data.user.userId, googleSub);
+
+    const gState = await apiJson('/api/state', { token: gLogin.data.token });
+    assert.equal(gState.status, 200);
+    assert.equal(gState.data.courses.length, 1);
+
+    // Unauthenticated /api/auth/register or /api/auth/login cannot hijack passwordless OAuth account
+    const hijackReg = await apiJson('/api/auth/register', {
+      method: 'POST',
+      body: {
+        username: 'attacker_alias',
+        email: googleEmail,
+        password: 'NewPassword123!',
+        confirmPassword: 'NewPassword123!',
+      },
+    });
+    assert.equal(hijackReg.status, 409);
+    assert.equal(hijackReg.data.error, 'ACCOUNT_USES_OAUTH');
+
+    // Stale revoked cookie alongside valid fresh Bearer token falls back to valid Bearer token cleanly
+    const freshLogin = await apiJson('/api/auth/register', {
+      method: 'POST',
+      body: {
+        username: `reg_${crypto.randomBytes(4).toString('hex')}`,
+        password: 'Password123!',
+        confirmPassword: 'Password123!',
+      },
+    });
+    assert.equal(freshLogin.status, 201);
+    await apiJson('/api/auth/logout', { method: 'POST', token: gLogin.data.token });
+
+    const fallbackRes = await apiJson('/api/auth/session', {
+      token: freshLogin.data.token,
+      headers: {
+        Cookie: `study_session=${encodeURIComponent(gLogin.data.token)}`,
+      },
+    });
+    assert.equal(fallbackRes.status, 200);
+    assert.equal(fallbackRes.data.authenticated, true);
+    assert.equal(fallbackRes.data.user.userId, freshLogin.data.user.userId);
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });

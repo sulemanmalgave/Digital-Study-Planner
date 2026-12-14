@@ -1501,6 +1501,8 @@ interface StoredUserRecord {
   name: string;
   email: string;
   passwordHash?: string; // bcrypt hash ($2a$10$...) - NEVER stored in plain text or sent to browser
+  googleId?: string;
+  authProvider?: 'native' | 'google' | 'firebase';
   emailVerified: boolean;
   createdAt: string;
   updatedAt: string;
@@ -2705,35 +2707,47 @@ const writeWorkspaceNonDestructiveAsync = async (
   return merged;
 };
 
-const getSessionTokenFromRequest = (req: express.Request): string | undefined => {
+const getSessionTokenCandidatesFromRequest = (req: express.Request): string[] => {
+  const candidates: string[] = [];
+  const pushUnique = (val?: string) => {
+    const clean = typeof val === 'string' ? val.trim() : '';
+    if (clean && !candidates.includes(clean)) {
+      candidates.push(clean);
+    }
+  };
+
   // 1. From HttpOnly Cookie: study_session=xxx
   const cookieHeader = req.headers.cookie;
   if (cookieHeader) {
     const match = cookieHeader.match(/(?:^|;\s*)study_session=([^;]+)/);
     if (match) {
       try {
-        return decodeURIComponent(match[1].trim());
+        pushUnique(decodeURIComponent(match[1].trim()));
       } catch (e) {
-        return match[1].trim();
+        pushUnique(match[1].trim());
       }
     }
   }
   // 2. From Authorization header: Bearer xxx
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
-    return authHeader.slice(7).trim();
+    pushUnique(authHeader.slice(7));
   }
   // 3. From custom x-session-token header
   const customHeader = req.headers['x-session-token'];
   if (typeof customHeader === 'string' && customHeader) {
-    return customHeader.trim();
+    pushUnique(customHeader);
   }
   // 4. From query param: ?token=xxx
   const queryToken = (req.query?.token || req.query?.sessionToken) as string;
   if (typeof queryToken === 'string' && queryToken) {
-    return queryToken.trim();
+    pushUnique(queryToken);
   }
-  return undefined;
+  return candidates;
+};
+
+const getSessionTokenFromRequest = (req: express.Request): string | undefined => {
+  return getSessionTokenCandidatesFromRequest(req)[0];
 };
 
 // Cryptographic JWT secret from server environment (ephemeral random fallback ONLY outside production; never hardcoded)
@@ -3079,39 +3093,35 @@ const revokedTokenHashes = new Set<string>();
  * persistent sessions stored in Cloud Firestore, then hydrates the user & workspace.
  */
 const authenticateRequestAsync = async (req: express.Request): Promise<EffectiveUserResult> => {
-  const token = getSessionTokenFromRequest(req);
+  const tokenCandidates = getSessionTokenCandidatesFromRequest(req);
   const platform = getActivePlatformAdapter();
 
-  if (token) {
+  const resolveSingleToken = async (token: string): Promise<EffectiveUserResult> => {
     const tokenHash = hashSessionToken(token);
 
     // 1. Check persistent revocation status in Firestore (survives Vercel cold starts) + local revocation set
     let persistentSession = null;
     let sessionDbUnavailable = false;
     if (revokedTokenHashes.has(tokenHash)) {
-      const revokedRes: EffectiveUserResult = {
+      return {
         userId: '',
         authenticated: false,
         failureReason: 'Session has been revoked',
         failureCode: 'SESSION_REVOKED',
         tokenType: token.includes('.') ? 'jwt' : 'session',
       };
-      (req as any).userContext = revokedRes;
-      return revokedRes;
     }
     if (platform.isConfigured) {
       try {
         const isRevoked = await platform.isSessionRevoked(tokenHash);
         if (isRevoked) {
-          const revokedRes: EffectiveUserResult = {
+          return {
             userId: '',
             authenticated: false,
             failureReason: 'Session has been revoked',
             failureCode: 'SESSION_REVOKED',
             tokenType: token.includes('.') ? 'jwt' : 'session',
           };
-          (req as any).userContext = revokedRes;
-          return revokedRes;
         }
         persistentSession = await platform.getSessionByTokenHash(tokenHash);
       } catch (err) {
@@ -3128,7 +3138,7 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
 
       if (jwtResult.valid && jwtResult.payload) {
         if (sessionDbUnavailable) {
-          const unavailableRes: EffectiveUserResult = {
+          return {
             userId: '',
             authenticated: false,
             dbUnavailable: true,
@@ -3136,8 +3146,6 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
             failureCode: 'DATABASE_UNAVAILABLE',
             tokenType: 'jwt',
           };
-          (req as any).userContext = unavailableRes;
-          return unavailableRes;
         }
 
         const payloadUid = (
@@ -3155,7 +3163,7 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
           email: payloadEmail || undefined,
         });
         if (userLookup.dbUnavailable) {
-          const unavailableRes: EffectiveUserResult = {
+          return {
             userId: '',
             authenticated: false,
             dbUnavailable: true,
@@ -3163,8 +3171,6 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
             failureCode: 'DATABASE_UNAVAILABLE',
             tokenType: 'jwt',
           };
-          (req as any).userContext = unavailableRes;
-          return unavailableRes;
         }
 
         // If user record doesn't exist yet in Firestore, create canonical user doc from verified JWT
@@ -3187,7 +3193,7 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
               await platform.saveUser(createdUser);
               finalUser = createdUser;
             } catch {
-              const unavailableRes: EffectiveUserResult = {
+              return {
                 userId: '',
                 authenticated: false,
                 dbUnavailable: true,
@@ -3195,8 +3201,6 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
                 failureCode: 'DATABASE_UNAVAILABLE',
                 tokenType: 'jwt',
               };
-              (req as any).userContext = unavailableRes;
-              return unavailableRes;
             }
           } else {
             finalUser = upsertUser(createdUser);
@@ -3206,21 +3210,19 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
         const resolvedUid = finalUser?.userId || payloadUid;
         const resolvedEmail = finalUser?.email || payloadEmail || undefined;
 
-        const okRes: EffectiveUserResult = {
+        return {
           userId: resolvedUid,
           userEmail: resolvedEmail,
           authenticated: true,
           tokenType: 'jwt',
           extractedUid: resolvedUid,
         };
-        (req as any).userContext = okRes;
-        return okRes;
       }
 
       // RS256 Firebase ID Token: verify cryptographically via Firebase Admin Auth
       if (jwtResult.requiresFirebaseVerify) {
         if (sessionDbUnavailable) {
-          const unavailableRes: EffectiveUserResult = {
+          return {
             userId: '',
             authenticated: false,
             dbUnavailable: true,
@@ -3228,8 +3230,6 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
             failureCode: 'DATABASE_UNAVAILABLE',
             tokenType: 'jwt',
           };
-          (req as any).userContext = unavailableRes;
-          return unavailableRes;
         }
         const fbVerify = await verifyFirebaseIdTokenWithAdmin(token);
         if (fbVerify.valid && fbVerify.uid) {
@@ -3238,7 +3238,7 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
             email: fbVerify.email,
           });
           if (fbLookup.dbUnavailable) {
-            const unavailableRes: EffectiveUserResult = {
+            return {
               userId: '',
               authenticated: false,
               dbUnavailable: true,
@@ -3246,8 +3246,6 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
               failureCode: 'DATABASE_UNAVAILABLE',
               tokenType: 'jwt',
             };
-            (req as any).userContext = unavailableRes;
-            return unavailableRes;
           }
           let fbUser = fbLookup.user;
           if (!fbUser) {
@@ -3256,6 +3254,7 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
               username: fbVerify.name || (fbVerify.email ? fbVerify.email.split('@')[0] : 'Student'),
               name: fbVerify.name || (fbVerify.email ? fbVerify.email.split('@')[0] : 'Student'),
               email: fbVerify.email || '',
+              authProvider: 'firebase',
               emailVerified: true,
               createdAt: new Date().toISOString(),
               updatedAt: new Date().toISOString(),
@@ -3267,25 +3266,21 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
               fbUser = upsertUser(newFbUser);
             }
           }
-          const okFb: EffectiveUserResult = {
+          return {
             userId: fbUser.userId,
             userEmail: fbUser.email || fbVerify.email,
             authenticated: true,
             tokenType: 'jwt',
             extractedUid: fbUser.userId,
           };
-          (req as any).userContext = okFb;
-          return okFb;
         }
-        const badFb: EffectiveUserResult = {
+        return {
           userId: '',
           authenticated: false,
           failureReason: 'Invalid signature',
           failureCode: 'INVALID_SIGNATURE',
           tokenType: 'jwt',
         };
-        (req as any).userContext = badFb;
-        return badFb;
       }
 
       // If HS256 signature failed due to ephemeral secret rotation in dev,
@@ -3293,21 +3288,19 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
       if (jwtResult.code === 'INVALID_SIGNATURE' && persistentSession && persistentSession.expiresAt > Date.now()) {
         // Fall through to persistent session validation below
       } else {
-        const badJwt: EffectiveUserResult = {
+        return {
           userId: '',
           authenticated: false,
           failureReason: jwtResult.error || 'Invalid signature',
           failureCode: jwtResult.code || 'INVALID_SIGNATURE',
           tokenType: 'jwt',
         };
-        (req as any).userContext = badJwt;
-        return badJwt;
       }
     }
 
     // 3. Opaque revocable session token (or rotated JWT matched to Firestore session)
     if (sessionDbUnavailable) {
-      const unavailableSess: EffectiveUserResult = {
+      return {
         userId: '',
         authenticated: false,
         dbUnavailable: true,
@@ -3315,8 +3308,6 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
         failureCode: 'DATABASE_UNAVAILABLE',
         tokenType: 'session',
       };
-      (req as any).userContext = unavailableSess;
-      return unavailableSess;
     }
 
     const activeSession = persistentSession || (!isFirestoreAuthoritativeMode() ? findSessionByToken(token) : undefined);
@@ -3326,7 +3317,7 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
         email: activeSession.email || undefined,
       });
       if (userLookup.dbUnavailable) {
-        const unavailableSess: EffectiveUserResult = {
+        return {
           userId: '',
           authenticated: false,
           dbUnavailable: true,
@@ -3334,32 +3325,47 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
           failureCode: 'DATABASE_UNAVAILABLE',
           tokenType: 'session',
         };
-        (req as any).userContext = unavailableSess;
-        return unavailableSess;
       }
       const matchedUser = userLookup.user;
       const resolvedUid = matchedUser?.userId || activeSession.userId;
       const resolvedEmail = matchedUser?.email || activeSession.email || undefined;
-      const okSess: EffectiveUserResult = {
+      return {
         userId: resolvedUid,
         userEmail: resolvedEmail,
         authenticated: true,
         tokenType: 'session',
         extractedUid: resolvedUid,
       };
-      (req as any).userContext = okSess;
-      return okSess;
     }
 
-    const badSess: EffectiveUserResult = {
+    return {
       userId: '',
       authenticated: false,
       failureReason: 'Session expired or not found',
       failureCode: 'SESSION_NOT_FOUND',
       tokenType: 'session',
     };
-    (req as any).userContext = badSess;
-    return badSess;
+  };
+
+  if (tokenCandidates.length > 0) {
+    let lastFailure: EffectiveUserResult | null = null;
+    for (const candidate of tokenCandidates) {
+      const attempt = await resolveSingleToken(candidate);
+      if (attempt.dbUnavailable) {
+        (req as any).userContext = attempt;
+        return attempt;
+      }
+      if (attempt.authenticated) {
+        (req as any).resolvedSessionToken = candidate;
+        (req as any).userContext = attempt;
+        return attempt;
+      }
+      lastFailure = attempt;
+    }
+    if (lastFailure) {
+      (req as any).userContext = lastFailure;
+      return lastFailure;
+    }
   }
 
   // Fallback to strict non-spoofable sync resolution (device-isolated guest only, rejects registered x-user-id headers)
@@ -3506,6 +3512,7 @@ app.use('/api', async (req, res, next) => {
     if (
       fullPath.startsWith('/api/subscription/') &&
       fullPath !== '/api/subscription/config' &&
+      fullPath !== '/api/subscription/paypal-config' &&
       fullPath !== '/api/subscription/detect-country'
     ) {
       if (!passesCsrfCheck(req)) {
@@ -6837,10 +6844,10 @@ Format cleanly in Markdown with bullet points:
     return 'US';
   }
 
-  // Google ID Token Server-Side Verification and Safe Account Association Endpoint
+  // Google ID Token Server-Side Verification, Persistent User/Session Creation & Safe Account Association Endpoint
   app.post('/api/auth/google', async (req, res) => {
     try {
-      const { credential } = req.body || {};
+      const { credential, state } = req.body || {};
       if (!credential || typeof credential !== 'string') {
         return res.status(400).json({
           success: false,
@@ -6867,9 +6874,18 @@ Format cleanly in Markdown with bullet points:
       }
 
       const tokenInfo: any = await tokeninfoResponse.json();
-      const googleSub = tokenInfo.sub;
-      const email = tokenInfo.email;
-      const name = tokenInfo.name || tokenInfo.given_name || 'Google Student';
+      const configuredClientId = sanitizeEnvVar(process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID || '');
+      if (configuredClientId && tokenInfo.aud && tokenInfo.aud !== configuredClientId) {
+        return res.status(401).json({
+          success: false,
+          error: 'INVALID_AUDIENCE',
+          message: 'Google ID token audience does not match this application.',
+        });
+      }
+
+      const googleSub = String(tokenInfo.sub || '').trim();
+      const email = typeof tokenInfo.email === 'string' ? tokenInfo.email.trim().toLowerCase() : '';
+      const name = String(tokenInfo.name || tokenInfo.given_name || (email ? email.split('@')[0] : 'Google Student')).trim();
       const picture = tokenInfo.picture || null;
       const emailVerified = tokenInfo.email_verified === 'true' || tokenInfo.email_verified === true;
 
@@ -6882,24 +6898,146 @@ Format cleanly in Markdown with bullet points:
         });
       }
 
-      console.log('[Google Auth] backend authentication succeeded for user', {
-        email: email ? `${email.slice(0, 3)}***` : 'unknown',
-        sub: `${googleSub.slice(0, 6)}***`,
+      // Resolve or create persistent user document in Cloud Firestore
+      const platform = getActivePlatformAdapter();
+      const lookupResult = await findUserPersistentDetailedAsync({
+        userId: googleSub,
+        email: email || undefined,
       });
+      if (lookupResult.dbUnavailable) {
+        return res.status(503).json({
+          success: false,
+          code: 'DATABASE_UNAVAILABLE',
+          error: 'DATABASE_UNAVAILABLE',
+          unavailable: true,
+          message: 'Account database is temporarily unavailable. Please try again shortly.',
+        });
+      }
 
-      // Safe non-destructive account linking & authoritative Firestore + ledger subscription lookup
-      console.log('[Google Auth] account linking started');
-      const authSub = await resolveAuthoritativeSubscriptionAsync(googleSub, email, 'US');
-      console.log('[Google Auth] account linking completed');
+      let targetUser = lookupResult.user;
+      const nowIso = new Date().toISOString();
+      if (!targetUser) {
+        const newGoogleUser: StoredUserRecord = {
+          userId: googleSub,
+          username: name || (email ? email.split('@')[0] : googleSub),
+          name: name || 'Google Student',
+          email: email || `${googleSub}@studyplanner.internal`,
+          googleId: googleSub,
+          authProvider: 'google',
+          emailVerified: Boolean(emailVerified),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        if (platform.isConfigured) {
+          try {
+            await platform.saveUser(newGoogleUser);
+            targetUser = newGoogleUser;
+          } catch {
+            return res.status(503).json({
+              success: false,
+              code: 'DATABASE_UNAVAILABLE',
+              error: 'DATABASE_UNAVAILABLE',
+              unavailable: true,
+              message: 'Unable to save Google account right now. Please try again.',
+            });
+          }
+        } else if (isProductionRuntime() || isServerless) {
+          return res.status(503).json({
+            success: false,
+            code: 'DATABASE_UNAVAILABLE',
+            error: 'DATABASE_UNAVAILABLE',
+            unavailable: true,
+            message: 'Persistent database is required for sign-in.',
+          });
+        } else {
+          targetUser = upsertUser(newGoogleUser);
+        }
+      } else {
+        targetUser.googleId = targetUser.googleId || googleSub;
+        targetUser.updatedAt = nowIso;
+        if (email && isRealNonInternalEmail(email) && (!targetUser.email || targetUser.email.endsWith('@studyplanner.internal'))) {
+          targetUser.email = email;
+        }
+        if (platform.isConfigured) {
+          await platform.saveUser(targetUser).catch(() => {});
+        } else {
+          upsertUser(targetUser);
+        }
+      }
+
+      // Authoritative persistent Firestore entitlement check
+      const authSub = await resolveAuthoritativeSubscriptionAsync(targetUser.userId, targetUser.email || email, 'US');
+
+      // Non-destructive workspace initialization / optional guest merge
+      try {
+        const incomingState: Partial<DatabaseSchema> =
+          state && typeof state === 'object' ? { ...(state as DatabaseSchema) } : {};
+        incomingState.profile = {
+          ...(incomingState.profile || ({} as any)),
+          userId: targetUser.userId,
+          name: targetUser.name || name,
+          email: targetUser.email || email || '',
+          ...(picture ? { photoURL: picture } : {}),
+        };
+        await writeWorkspaceNonDestructiveAsync(targetUser.userId, incomingState, {
+          userEmail: targetUser.email || email,
+          authoritativeSubscription: authSub.verified && !authSub.unavailable ? authSub.subscription : undefined,
+        });
+      } catch (wsErr) {
+        console.warn('[Google Auth] Non-fatal workspace sync warning:', (wsErr as Error)?.message);
+      }
+
+      // Sign HS256 JWT and persist revocable session so reloads & cold starts stay signed in
+      const signedJwt = signJwtToken({
+        uid: targetUser.userId,
+        userId: targetUser.userId,
+        email: targetUser.email || email,
+        name: targetUser.username || targetUser.name || name,
+      });
+      const expiresAt = Date.now() + 30 * 24 * 60 * 60 * 1000;
+      if (platform.isConfigured) {
+        try {
+          await platform.saveSession({
+            tokenHash: hashSessionToken(signedJwt),
+            userId: targetUser.userId,
+            email: targetUser.email || email || '',
+            createdAt: Date.now(),
+            expiresAt,
+            revokedAt: null,
+          });
+        } catch {
+          return res.status(503).json({
+            success: false,
+            code: 'DATABASE_UNAVAILABLE',
+            error: 'DATABASE_UNAVAILABLE',
+            unavailable: true,
+            message: 'Unable to persist authenticated session right now. Please try again.',
+          });
+        }
+      } else {
+        saveSession({
+          token: signedJwt,
+          userId: targetUser.userId,
+          email: targetUser.email || email || '',
+          createdAt: Date.now(),
+          expiresAt,
+        });
+      }
+
+      setAuthSessionCookie(req, res, signedJwt);
+      res.setHeader('x-session-token', signedJwt);
+
       console.log('[Google Auth] Premium status retrieved:', authSub.hasActiveSubscription ? `Active (${authSub.subscription.plan})` : 'Free Tier');
 
       return res.json({
         success: true,
+        token: signedJwt,
         user: {
-          uid: googleSub,
+          ...sanitizeUser(targetUser),
+          uid: targetUser.userId,
           googleId: googleSub,
-          email: email || null,
-          displayName: name,
+          email: targetUser.email || email || null,
+          displayName: targetUser.name || name,
           photoURL: picture,
           emailVerified,
         },
@@ -6907,7 +7045,9 @@ Format cleanly in Markdown with bullet points:
         subscription: authSub.subscription.subscriptionStatus === 'free' ? null : authSub.subscription,
         entitlementVerified: authSub.verified,
         verificationUnavailable: authSub.unavailable,
+        unavailable: authSub.unavailable,
         persistentStoreConfigured: authSub.persistentStoreConfigured,
+        authSecretConfigured: isAuthSecretConfigured(),
       });
     } catch (err: any) {
       console.error('[Google Auth] Internal server error during Google token verification:', err);
@@ -6979,6 +7119,15 @@ Format cleanly in Markdown with bullet points:
       const platform = getActivePlatformAdapter();
 
       if (existingUser) {
+        if (
+          !existingUser.passwordHash &&
+          (existingUser.googleId || existingUser.authProvider === 'google' || existingUser.authProvider === 'firebase')
+        ) {
+          return res.status(409).json({
+            error: 'ACCOUNT_USES_OAUTH',
+            message: 'An account with this email or username uses Google / Firebase sign-in. Please sign in with that method.',
+          });
+        }
         if (!existingUser.passwordHash) {
           // Legacy user claiming their existing account and establishing password
           const salt = await bcrypt.genSalt(10);
@@ -7241,8 +7390,16 @@ Format cleanly in Markdown with bullet points:
 
       const platform = getActivePlatformAdapter();
 
-      // Support legacy accounts that were created prior to password credentials
+      // Support legacy accounts that were created prior to password credentials (never hijack OAuth accounts)
       if (!user.passwordHash) {
+        if (user.googleId || user.authProvider === 'google' || user.authProvider === 'firebase') {
+          return res.status(401).json({
+            success: false,
+            code: 'ACCOUNT_USES_OAUTH',
+            error: 'ACCOUNT_USES_OAUTH',
+            message: 'This account uses Google / Firebase sign-in. Please sign in with that provider.',
+          });
+        }
         if (password.length < 6) {
           return res.status(400).json({
             success: false,
@@ -7390,9 +7547,7 @@ Format cleanly in Markdown with bullet points:
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     try {
       const platform = getActivePlatformAdapter();
-      const tokensToRevoke = new Set<string>();
-      const primaryToken = getSessionTokenFromRequest(req);
-      if (primaryToken) tokensToRevoke.add(primaryToken);
+      const tokensToRevoke = new Set<string>(getSessionTokenCandidatesFromRequest(req));
       if (req.cookies?.study_session && typeof req.cookies.study_session === 'string') {
         tokensToRevoke.add(req.cookies.study_session);
       }
@@ -7503,7 +7658,7 @@ Format cleanly in Markdown with bullet points:
           ? null
           : authSub.subscription;
 
-      const existingToken = getSessionTokenFromRequest(req);
+      const existingToken = (req as any).resolvedSessionToken || getSessionTokenFromRequest(req);
       const existingJwtValid = Boolean(existingToken && verifyJwtSignature(existingToken).valid);
       const signedJwt = existingJwtValid && existingToken
         ? existingToken
@@ -7862,27 +8017,38 @@ Format cleanly in Markdown with bullet points:
     res.json({ country, isIndia: country === 'IN' });
   });
 
-  // Public subscription gateway configuration endpoint
-  app.get('/api/subscription/config', (req, res) => {
+  const buildPayPalPublicConfig = () => {
     const paypalCreds = getPaypalCredentials();
-    const paypalCid = paypalCreds.clientId || process.env.VITE_PAYPAL_CLIENT_ID || '';
+    const paypalCid = sanitizeEnvVar(paypalCreds.clientId || process.env.VITE_PAYPAL_CLIENT_ID || '');
     const paypalMode = paypalCreds.mode;
-    const razorpayKey = process.env.RAZORPAY_KEY_ID || process.env.VITE_RAZORPAY_KEY_ID || '';
-    const paypalMonthlyPlanId = paypalCreds.monthlyPlanId || '';
-    const paypalYearlyPlanId = paypalCreds.yearlyPlanId || '';
+    const razorpayKey = sanitizeEnvVar(process.env.RAZORPAY_KEY_ID || process.env.VITE_RAZORPAY_KEY_ID || '');
+    const paypalMonthlyPlanId = sanitizeEnvVar(paypalCreds.monthlyPlanId || '');
+    const paypalYearlyPlanId = sanitizeEnvVar(paypalCreds.yearlyPlanId || '');
     const paypalRecurringAvailable = Boolean(paypalCid && paypalMonthlyPlanId && paypalYearlyPlanId);
 
-    res.json({
-      intlGateway: 'paypal',
+    return {
+      intlGateway: 'paypal' as const,
+      clientId: paypalCid,
       paypalClientId: paypalCid,
+      mode: paypalMode,
       paypalMode,
+      PAYPAL_CLIENT_ID: paypalCid,
+      PAYPAL_MODE: paypalMode,
       isPayPalConfigured: Boolean(paypalCid),
+      recurringAvailable: paypalRecurringAvailable,
       paypalRecurringAvailable,
+      monthlyPlanId: paypalMonthlyPlanId || null,
+      yearlyPlanId: paypalYearlyPlanId || null,
       paypalMonthlyPlanId: paypalMonthlyPlanId || null,
       paypalYearlyPlanId: paypalYearlyPlanId || null,
       razorpayKeyId: razorpayKey,
       isRazorpayConfigured: Boolean(razorpayKey),
-    });
+    };
+  };
+
+  // Public subscription gateway configuration endpoints (PayPal & Razorpay)
+  app.get(['/api/subscription/config', '/api/subscription/paypal-config'], (_req, res) => {
+    res.json(buildPayPalPublicConfig());
   });
 
   // Create Checkout Order securely on the backend

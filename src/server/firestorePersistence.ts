@@ -16,6 +16,8 @@ export interface PersistentUserRecord {
   name: string;
   email: string;
   passwordHash?: string;
+  googleId?: string;
+  authProvider?: 'native' | 'google' | 'firebase';
   emailVerified: boolean;
   createdAt: string;
   updatedAt: string;
